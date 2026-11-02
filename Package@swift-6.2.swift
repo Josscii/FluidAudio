@@ -48,7 +48,7 @@ let package = Package(
             name: "Diarizer",
             description: "Speaker diarization (pyannote, Sortformer, LS-EEND, Nemotron 3)."
         ),
-        .default(enabledTraits: ["NemoTextProcessing", "TTS", "Diarizer"]),
+        .default(enabledTraits: []),
     ],
     dependencies: [],
     targets: [
