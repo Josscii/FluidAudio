@@ -35,6 +35,7 @@ let package = Package(
             exclude: ["ASR/Parakeet/Unified/benchmark.md"],
             swiftSettings: [
                 // Package@swift-6.2.swift exposes these as opt-out traits (#990).
+                .define("NemoTextProcessing"),
                 .define("TTS"),
                 .define("Diarizer"),
             ]

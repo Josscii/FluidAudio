@@ -1,5 +1,5 @@
 #if TTS
-#if canImport(CNemoTextProcessing)
+#if NemoTextProcessing && canImport(CNemoTextProcessing)
 import CNemoTextProcessing
 #endif
 import Foundation
@@ -31,7 +31,7 @@ public enum NemoTextNormalizer {
     /// was resolved with the `NemoTextProcessing` trait disabled (#880, #888);
     /// `normalize` then returns its input unchanged.
     public static var isAvailable: Bool {
-        #if canImport(CNemoTextProcessing)
+        #if NemoTextProcessing && canImport(CNemoTextProcessing)
         return true
         #else
         return false
@@ -44,7 +44,7 @@ public enum NemoTextNormalizer {
     /// not linked (`isAvailable == false`) — so this is always safe to call as
     /// a frontend pre-pass.
     public static func normalize(_ text: String, language: Language) -> String {
-        #if canImport(CNemoTextProcessing)
+        #if NemoTextProcessing && canImport(CNemoTextProcessing)
         guard let ptr = nemo_tn_fst(text, language.rawValue) else { return text }
         defer { nemo_free_string(ptr) }
         return String(cString: ptr)
