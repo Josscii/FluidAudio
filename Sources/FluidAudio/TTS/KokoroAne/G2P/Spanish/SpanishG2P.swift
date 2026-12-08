@@ -21,6 +21,13 @@ enum SpanishG2P {
     /// Text → Kokoro IPA. `lexicon` overrides the rules for fully stressed
     /// words (the exceptions cache); function words always use the rules.
     static func phonemize(_ text: String, lexicon: KokoroAneLexicon = .empty) -> String {
+        phonemizeWithSpans(text, lexicon: lexicon).phonemes
+    }
+
+    static func phonemizeWithSpans(
+        _ text: String,
+        lexicon: KokoroAneLexicon = .empty
+    ) -> (normalizedText: String, phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
         let normalized = text.precomposedStringWithCanonicalMapping
             .replacingOccurrences(of: "«", with: "“")
             .replacingOccurrences(of: "»", with: "”")
@@ -30,7 +37,15 @@ enum SpanishG2P {
         var items: [Item] = []
         for (index, token) in tokens.enumerated() {
             guard token.isWord else {
-                items.append(Item(kind: .punctuation, text: token.text, stress: .primary))
+                items.append(
+                    Item(
+                        kind: .punctuation,
+                        text: token.text,
+                        stress: .primary,
+                        utf16Location: token.utf16Location,
+                        utf16Length: token.utf16Length
+                    )
+                )
                 continue
             }
             let lower = token.text.lowercased()
@@ -41,14 +56,22 @@ enum SpanishG2P {
             if stress != .primary, pauseMarks.contains(next) {
                 stress = .primary
             }
-            items.append(Item(kind: isAcronym(token.text) ? .acronym : .word, text: lower, stress: stress))
+            items.append(
+                Item(
+                    kind: isAcronym(token.text) ? .acronym : .word,
+                    text: lower,
+                    stress: stress,
+                    utf16Location: token.utf16Location,
+                    utf16Length: token.utf16Length
+                )
+            )
         }
 
-        var output: [(isWord: Bool, text: String)] = []
+        var output: [(isWord: Bool, text: String, utf16Location: Int, utf16Length: Int)] = []
         var previous: Unicode.Scalar?  // last phone of the phrase so far; nil after a pause
         for item in items {
             if item.kind == .punctuation {
-                output.append((false, item.text))
+                output.append((false, item.text, item.utf16Location, item.utf16Length))
                 if pauseMarks.contains(item.text) { previous = nil }
                 continue
             }
@@ -79,10 +102,11 @@ enum SpanishG2P {
                 }
                 output[output.count - 1].text = prior
             }
-            output.append((true, phonemes))
+            output.append((true, phonemes, item.utf16Location, item.utf16Length))
             if let last = bare.unicodeScalars.last { previous = last }
         }
-        return join(output)
+        let joined = joinWithSpans(output)
+        return (normalized, joined.phonemes, joined.wordSpans)
     }
 
     // MARK: - Word level
@@ -415,11 +439,15 @@ enum SpanishG2P {
         var kind: ItemKind
         var text: String
         var stress: Stress
+        var utf16Location: Int = 0
+        var utf16Length: Int = 0
     }
 
     struct Token {
         var text: String
         var isWord: Bool
+        var utf16Location: Int = 0
+        var utf16Length: Int = 0
     }
 
     /// Letter runs are words; every other non-space, non-digit character is a
@@ -427,25 +455,38 @@ enum SpanishG2P {
     static func tokenize(_ text: String) -> [Token] {
         var tokens: [Token] = []
         var word = ""
-        for ch in text {
+        var wordStart: Int?
+        var wordEnd = 0
+        for index in text.indices {
+            let ch = text[index]
+            let utf16Start = index.utf16Offset(in: text)
+            let utf16Len = ch.utf16.count
             if ch.isLetter {
+                if wordStart == nil { wordStart = utf16Start }
                 word.append(ch)
+                wordEnd = utf16Start + utf16Len
                 continue
             }
-            if !word.isEmpty {
-                tokens.append(Token(text: word, isWord: true))
+            if !word.isEmpty, let start = wordStart {
+                tokens.append(Token(text: word, isWord: true, utf16Location: start, utf16Length: wordEnd - start))
                 word = ""
+                wordStart = nil
             }
             if !ch.isWhitespace, !ch.isNumber, ch != "_" {
-                tokens.append(Token(text: String(ch), isWord: false))
+                tokens.append(Token(text: String(ch), isWord: false, utf16Location: utf16Start, utf16Length: utf16Len))
             }
         }
-        if !word.isEmpty { tokens.append(Token(text: word, isWord: true)) }
+        if !word.isEmpty, let start = wordStart {
+            tokens.append(Token(text: word, isWord: true, utf16Location: start, utf16Length: wordEnd - start))
+        }
         return tokens
     }
 
-    private static func join(_ items: [(isWord: Bool, text: String)]) -> String {
+    private static func joinWithSpans(
+        _ items: [(isWord: Bool, text: String, utf16Location: Int, utf16Length: Int)]
+    ) -> (phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
         var s = ""
+        var wordSpans: [KokoroAneWordPhonemeSpan] = []
         for item in items {
             if !item.isWord, attachLeft.contains(item.text) {
                 while s.last == " " { s.removeLast() }
@@ -453,10 +494,25 @@ enum SpanishG2P {
             } else if !item.isWord, attachRight.contains(item.text) {
                 s += item.text
             } else {
-                s += item.text + " "
+                let startScalar = s.unicodeScalars.count
+                s += item.text
+                let endScalar = s.unicodeScalars.count
+                if item.isWord && !item.text.isEmpty && item.utf16Length > 0 {
+                    wordSpans.append(
+                        KokoroAneWordPhonemeSpan(
+                            utf16Location: item.utf16Location,
+                            utf16Length: item.utf16Length,
+                            phonemeScalarRange: startScalar..<endScalar
+                        )
+                    )
+                }
+                s += " "
             }
         }
-        return s.trimmingCharacters(in: .whitespaces)
+        let trimmed = s.trimmingCharacters(in: .whitespaces)
+        // `s` only ever has trailing `" "` (no leading spaces from `attachLeft`/`attachRight`),
+        // so scalar offsets from `0` remain valid after trimming trailing spaces.
+        return (trimmed, wordSpans)
     }
 
     private static func stripStress(_ s: String) -> String {

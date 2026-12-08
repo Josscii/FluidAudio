@@ -362,17 +362,32 @@ public actor KokoroAneManager {
         voice: String? = nil,
         speed: Float = KokoroAneConstants.defaultSpeed
     ) async throws -> KokoroAneSynthesisResult {
-        var parts: [KokoroAneSynthesisResult] = []
-        let frontend = try await synthesizeChunks(text: text, voice: voice, speed: speed) { parts.append($0) }
-        guard parts.count > 1 else {
-            guard let only = parts.first else {
-                throw KokoroAneError.inputProcessingFailed("No phonemes to synthesize for '\(text)'.")
-            }
-            return only
+        var renderedChunks: [KokoroAneWordTimestampBuilder.RenderedChunk] = []
+        let frontend = try await synthesizeChunks(text: text, voice: voice, speed: speed) { part, scalarRange in
+            renderedChunks.append(
+                KokoroAneWordTimestampBuilder.RenderedChunk(part: part, scalarRange: scalarRange)
+            )
         }
-        var result = KokoroAneSynthesisResult.concatenating(parts)
-        result.normalizedText = frontend.normalizedText
-        result.phonemes = frontend.phonemes
+        guard !renderedChunks.isEmpty else {
+            throw KokoroAneError.inputProcessingFailed("No phonemes to synthesize for '\(text)'.")
+        }
+        var result: KokoroAneSynthesisResult
+        if renderedChunks.count == 1 {
+            result = renderedChunks[0].part
+        } else {
+            result = KokoroAneSynthesisResult.concatenating(renderedChunks.map(\.part))
+            result.normalizedText = frontend.normalizedText
+            result.phonemes = frontend.phonemes
+        }
+        let vocab = try await store.vocabulary()
+        result.wordTimestamps = KokoroAneWordTimestampBuilder.build(
+            originalText: text,
+            normalizedText: frontend.normalizedText,
+            phonemes: frontend.phonemes,
+            wordSpans: frontend.wordSpans,
+            renderedChunks: renderedChunks,
+            vocab: vocab
+        )
         return result
     }
 
@@ -404,8 +419,8 @@ public actor KokoroAneManager {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    _ = try await self.synthesizeChunks(text: text, voice: voice, speed: speed) {
-                        continuation.yield($0)
+                    _ = try await self.synthesizeChunks(text: text, voice: voice, speed: speed) { part, _ in
+                        continuation.yield(part)
                     }
                     continuation.finish()
                 } catch {
@@ -421,8 +436,11 @@ public actor KokoroAneManager {
     /// cancellation before every chunk. On v3 the chunks run two at a time
     /// (``synthesizeV3Chunks(_:normalizedText:voice:speed:deliver:)``).
     private func synthesizeChunks(
-        text: String, voice: String?, speed: Float, deliver: (KokoroAneSynthesisResult) -> Void
-    ) async throws -> (normalizedText: String?, phonemes: String) {
+        text: String,
+        voice: String?,
+        speed: Float,
+        deliver: (KokoroAneSynthesisResult, Range<Int>) -> Void
+    ) async throws -> (normalizedText: String?, phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
         let frontend = try await resolveFrontend(for: text)
         // Chunk after normalization / G2P so written forms are never split; the
         // cap is in Unicode scalars, as the vocab encoder counts it (#712, #940).
@@ -430,25 +448,23 @@ public actor KokoroAneManager {
             of: frontend.phonemes, sources: frontend.punctuationSources, version: store.version, policy: chunkPolicy,
             packCap: try await packCap(speed: speed))
         guard chunks.count > 1 else {
-            deliver(
-                try await runChain(
-                    phonemes: frontend.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
-                    punctuationSources: frontend.punctuationSources))
-            return (frontend.normalizedText, frontend.phonemes)
+            _ = try await runChain(
+                phonemes: frontend.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
+                punctuationSources: frontend.punctuationSources, scalarOffset: 0, deliverPart: deliver)
+            return (frontend.normalizedText, frontend.phonemes, frontend.wordSpans)
         }
         if store.version == .v3 {
             try await synthesizeV3Chunks(
                 chunks, normalizedText: frontend.normalizedText, voice: voice, speed: speed, deliver: deliver)
-            return (frontend.normalizedText, frontend.phonemes)
+            return (frontend.normalizedText, frontend.phonemes, frontend.wordSpans)
         }
         for chunk in chunks {
             try Task.checkCancellation()
-            deliver(
-                try await runChain(
-                    phonemes: chunk.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
-                    punctuationSources: chunk.sources))
+            _ = try await runChain(
+                phonemes: chunk.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
+                punctuationSources: chunk.sources, scalarOffset: chunk.scalarRange.lowerBound, deliverPart: deliver)
         }
-        return (frontend.normalizedText, frontend.phonemes)
+        return (frontend.normalizedText, frontend.phonemes, frontend.wordSpans)
     }
 
     /// A chunk of a v3 text request after stage 1, or one whose durations overran the frame cap,
@@ -468,33 +484,50 @@ public actor KokoroAneManager {
     /// The next chunk's utterance-initial silence is dropped so the pause
     /// between sentences matches a single pass (see `droppingLeadingSilence`).
     private func synthesizeV3Chunks(
-        _ chunks: [(phonemes: String, sources: [Int: Character]?)], normalizedText: String?, voice: String?,
-        speed: Float, deliver: (KokoroAneSynthesisResult) -> Void
+        _ chunks: [(phonemes: String, sources: [Int: Character]?, scalarRange: Range<Int>)],
+        normalizedText: String?,
+        voice: String?,
+        speed: Float,
+        deliver: (KokoroAneSynthesisResult, Range<Int>) -> Void
     ) async throws {
         try await KokoroAneChunkPipeline.run(
             chunks,
             encode: { chunk in try await self.encodeV3Chunk(chunk, voice: voice, speed: speed) },
-            decode: { index, chunk, prepared in
-                var part: KokoroAneSynthesisResult
+            decode: { index, chunk, prepared -> [KokoroAneWordTimestampBuilder.RenderedChunk] in
                 switch prepared {
                 case .encoded(let encoded):
-                    part = try await store.decodeV3(encoded)
+                    var part = try await store.decodeV3(encoded)
                     part.normalizedText = normalizedText
                     part.phonemes = chunk.phonemes
+                    let adjusted = index > 0 ? part.droppingLeadingSilence() : part
+                    return [KokoroAneWordTimestampBuilder.RenderedChunk(part: adjusted, scalarRange: chunk.scalarRange)]
                 case .exceedsFrameCap:
-                    part = try await runChain(
+                    var rendered: [KokoroAneWordTimestampBuilder.RenderedChunk] = []
+                    _ = try await runChain(
                         phonemes: chunk.phonemes, normalizedText: normalizedText, voice: voice, speed: speed,
-                        punctuationSources: chunk.sources)
+                        punctuationSources: chunk.sources, scalarOffset: chunk.scalarRange.lowerBound
+                    ) { subPart, subRange in
+                        let adjusted = (index > 0 && rendered.isEmpty) ? subPart.droppingLeadingSilence() : subPart
+                        rendered.append(
+                            KokoroAneWordTimestampBuilder.RenderedChunk(part: adjusted, scalarRange: subRange)
+                        )
+                    }
+                    return rendered
                 }
-                return index > 0 ? part.droppingLeadingSilence() : part
             },
-            deliver: { _, part in deliver(part) })
+            deliver: { _, rendered in
+                for item in rendered {
+                    deliver(item.part, item.scalarRange)
+                }
+            })
     }
 
     /// Stage 1 of one v3 chunk. A chunk whose durations overrun the frame cap is left to
     /// `runChain`, which splits it at a pause.
     private func encodeV3Chunk(
-        _ chunk: (phonemes: String, sources: [Int: Character]?), voice: String?, speed: Float
+        _ chunk: (phonemes: String, sources: [Int: Character]?, scalarRange: Range<Int>),
+        voice: String?,
+        speed: Float
     ) async throws -> PreparedV3Chunk {
         let inputs = try await chainInputs(phonemes: chunk.phonemes, voice: voice, punctuationSources: chunk.sources)
         do {
@@ -516,7 +549,7 @@ public actor KokoroAneManager {
     static func chunks(
         of phonemes: String, sources: [Int: Character]?, version: KokoroAneVersion,
         policy: KokoroAneChunkPolicy = .packed, packCap: Int = KokoroAneSentenceChunker.v3MaxPhonemes
-    ) -> [(phonemes: String, sources: [Int: Character]?)] {
+    ) -> [(phonemes: String, sources: [Int: Character]?, scalarRange: Range<Int>)] {
         let scalars = phonemes.unicodeScalars.map(Character.init)
         let ranges: [Range<Int>]
         switch version {
@@ -525,7 +558,10 @@ public actor KokoroAneManager {
         case .legacy:
             ranges = PhonemeChunker.chunkRanges(scalars, maxLength: KokoroAneConstants.maxPhonemeLength)
         }
-        return ranges.map { KokoroAnePauses.piece(of: scalars, $0, sources: sources) }
+        return ranges.map { range in
+            let piece = KokoroAnePauses.piece(of: scalars, range, sources: sources)
+            return (piece.phonemes, piece.sources, range)
+        }
     }
 
     /// Phonemes v3 packs a pass to at `speed`: the count whose predicted frames fit the largest decoder
@@ -572,14 +608,20 @@ public actor KokoroAneManager {
     /// text only; `nil` elsewhere, see ``KokoroAnePauses/spans``).
     func resolveFrontend(
         for text: String
-    ) async throws -> (normalizedText: String?, phonemes: String, punctuationSources: [Int: Character]?) {
+    ) async throws -> (
+        normalizedText: String?,
+        phonemes: String,
+        punctuationSources: [Int: Character]?,
+        wordSpans: [KokoroAneWordPhonemeSpan]
+    ) {
         switch variant {
         case .english:
             // Byte-exact NeMo TN before G2P via the shared frontend entry
             // point: "$5" → "five dollars", "2024" → "twenty twenty four".
             // No-op for plain prose.
             let normalized = EnglishTextNormalizer.normalizeForFrontend(text)
-            return (normalized, try await phonemize(text: normalized), nil)
+            let result = try await phonemizeWithSpans(text: normalized)
+            return (normalized, result.phonemes, nil, result.wordSpans)
         case .mandarin:
             try await store.loadIfNeeded()
             // Normalize written forms to their Mandarin reading before
@@ -595,26 +637,27 @@ public actor KokoroAneManager {
             }
             if MandarinG2P.looksLikeHanzi(normalized) {
                 let g2p = try await store.mandarinG2PPipeline()
-                let traced = try await g2p.phonemizeTracingPunctuation(normalized)
-                return (normalized, traced.phonemes, traced.punctuationSources)
+                let traced = try await g2p.phonemizeTracingPunctuationAndSpans(normalized)
+                return (traced.verbalizedText, traced.phonemes, traced.punctuationSources, traced.wordSpans)
             } else {
                 // No Hanzi present → caller already supplied bopomofo /
                 // ASCII punctuation. Pass through so power users can
                 // still override pronunciation manually.
-                return (nil, normalized, nil)
+                return (nil, normalized, nil, [])
             }
         case .japanese:
             // Pre-computed IPA (issue #698) passes through untouched: NFKC
             // would fold its modifier letters (ʲ → j). Anything outside the
             // phoneme alphabet — kana, kanji, half-width kana, digits — is
             // text and goes through normalization and the frontend.
-            guard !Self.looksLikePrecomputedJapaneseIPA(text) else { return (nil, text, nil) }
+            guard !Self.looksLikePrecomputedJapaneseIPA(text) else { return (nil, text, nil, []) }
             // The NeMo FST drops half-width dakuten (ｶﾞ → カ) and reads the
             // full-width tilde as a symbol, so fold both before it runs.
             let folded = JapaneseCutlet.foldingHalfWidthForms(text)
             let normalized = NemoTextNormalizer.normalize(folded, language: .japanese)
             let g2p = try await store.japaneseG2PPipeline()
-            return (normalized, try await g2p.phonemize(normalized), nil)
+            let result = try await g2p.phonemizeWithSpans(normalized)
+            return (result.normalizedText, result.phonemes, nil, result.wordSpans)
         case .spanish:
             var normalized = NemoTextNormalizer.normalize(text, language: .spanish)
             // Without the engine linked, read numbers here rather than let the
@@ -623,14 +666,18 @@ public actor KokoroAneManager {
                 normalized = RomanceNumberNormalizer.normalize(normalized, language: .spanish)
             }
             let lexicon = await store.spanishLexicon()
-            return (normalized, try Self.nonEmpty(SpanishG2P.phonemize(normalized, lexicon: lexicon), for: text), nil)
+            let result = SpanishG2P.phonemizeWithSpans(normalized, lexicon: lexicon)
+            _ = try Self.nonEmpty(result.phonemes, for: text)
+            return (result.normalizedText, result.phonemes, nil, result.wordSpans)
         case .french:
             var normalized = NemoTextNormalizer.normalize(text, language: .french)
             if !NemoTextNormalizer.isAvailable {
                 normalized = RomanceNumberNormalizer.normalize(normalized, language: .french)
             }
             let g2p = try await store.frenchG2PPipeline()
-            return (normalized, try Self.nonEmpty(await g2p.phonemize(normalized), for: text), nil)
+            let result = try await g2p.phonemizeWithSpans(normalized)
+            _ = try Self.nonEmpty(result.phonemes, for: text)
+            return (result.normalizedText, result.phonemes, nil, result.wordSpans)
         }
     }
 
@@ -687,7 +734,9 @@ public actor KokoroAneManager {
         normalizedText: String?,
         voice: String?,
         speed: Float,
-        punctuationSources: [Int: Character]? = nil
+        punctuationSources: [Int: Character]? = nil,
+        scalarOffset: Int = 0,
+        deliverPart: (KokoroAneSynthesisResult, Range<Int>) -> Void = { _, _ in }
     ) async throws -> KokoroAneSynthesisResult {
         let (inputIds, styleS, styleTimbre, pauses) = try await chainInputs(
             phonemes: phonemes, voice: voice, punctuationSources: punctuationSources)
@@ -702,6 +751,10 @@ public actor KokoroAneManager {
                     inputIds: inputIds, styleS: styleS, styleTimbre: styleTimbre, speed: speed, pauses: pauses,
                     store: store)
             }
+            result.normalizedText = normalizedText
+            result.phonemes = phonemes
+            let range = scalarOffset..<(scalarOffset + phonemes.unicodeScalars.count)
+            deliverPart(result, range)
         } catch let error as KokoroAneError {
             // Long pauses can push a pass past the frame cap; render the
             // halves on either side of a pause separately.
@@ -709,17 +762,19 @@ public actor KokoroAneManager {
                 let pieces = KokoroAnePauses.split(phonemes, atPauseNearestMiddle: pauses, sources: punctuationSources)
             else { throw error }
             var parts: [KokoroAneSynthesisResult] = []
+            var pieceOffset = scalarOffset
             for piece in pieces {
                 try Task.checkCancellation()
                 parts.append(
                     try await runChain(
-                        phonemes: piece.phonemes, normalizedText: nil, voice: voice, speed: speed,
-                        punctuationSources: piece.sources))
+                        phonemes: piece.phonemes, normalizedText: normalizedText, voice: voice, speed: speed,
+                        punctuationSources: piece.sources, scalarOffset: pieceOffset, deliverPart: deliverPart))
+                pieceOffset += piece.phonemes.unicodeScalars.count
             }
             result = KokoroAneSynthesisResult.concatenating(parts)
+            result.normalizedText = normalizedText
+            result.phonemes = phonemes
         }
-        result.normalizedText = normalizedText
-        result.phonemes = phonemes
         return result
     }
 
@@ -728,11 +783,15 @@ public actor KokoroAneManager {
     /// form `tˈO`, issue #691), per-word BART G2P fallback for OOV words,
     /// and vocab-supported punctuation kept as prosody/pause tokens.
     private func phonemize(text: String) async throws -> String {
+        try await phonemizeWithSpans(text: text).phonemes
+    }
+
+    private func phonemizeWithSpans(text: String) async throws -> (phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
         let phonemizer = await ensureEnglishPhonemizer()
-        let raw = try await phonemizer.phonemize(text) { [englishG2P] word in
+        let result = try await phonemizer.phonemizeWithSpans(text) { [englishG2P] word in
             try await englishG2P.phonemize(word: word)
         }
-        return Self.misakiOutputForm(raw)
+        return (Self.misakiOutputForm(result.phonemes), result.wordSpans)
     }
 
     /// misaki's flap step for Kokoro v1.0 (`G2P.__call__`): `ɾ` → `T`. The
@@ -790,7 +849,8 @@ public actor KokoroAneManager {
         return phonemizer
     }
 
-    private func wavData(from result: KokoroAneSynthesisResult) throws -> Data {
+    /// Encode a synthesis result's samples into a 24 kHz mono 16-bit PCM WAV.
+    public nonisolated func wavData(from result: KokoroAneSynthesisResult) throws -> Data {
         do {
             // All variants write at the model's native level (no
             // peak-normalization) so the output matches the PyTorch reference

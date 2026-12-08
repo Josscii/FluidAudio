@@ -99,8 +99,20 @@ public struct MandarinG2P: Sendable {
     func phonemizeTracingPunctuation(
         _ text: String
     ) async throws -> (phonemes: String, punctuationSources: [Int: Character]) {
+        let result = try await phonemizeTracingPunctuationAndSpans(text)
+        return (result.phonemes, result.punctuationSources)
+    }
+
+    func phonemizeTracingPunctuationAndSpans(
+        _ text: String
+    ) async throws -> (
+        verbalizedText: String,
+        phonemes: String,
+        punctuationSources: [Int: Character],
+        wordSpans: [KokoroAneWordPhonemeSpan]
+    ) {
         let verbalized = MandarinNumberNormalizer.normalize(text)
-        let traced = Self.normalizeTracingPunctuation(verbalized)
+        let traced = Self.normalizeTracingPunctuationWithRanges(verbalized)
         guard !traced.isEmpty else {
             throw KokoroAneError.inputProcessingFailed("(empty input)")
         }
@@ -145,16 +157,23 @@ public struct MandarinG2P: Sendable {
 
         var output = ""
         var punctuationSources: [Int: Character] = [:]
+        var wordSpans: [KokoroAneWordPhonemeSpan] = []
         var pendingSyllables: [MandarinPinyinNormalizer.Syllable] = []
         // Parallel to `pendingSyllables`: a `/` goes before this syllable.
         var pendingSlash: [Bool] = []
+        var pendingRanges: [(location: Int, length: Int)] = []
         // The Hanzi behind `pendingSyllables`, so the erhua pass can tell
         // `儿` from `二` / `而` / `耳` / `尔`, which all read `er`.
         var pendingHanzi: [Character] = []
 
-        func appendPending(_ syllables: [MandarinPinyinNormalizer.Syllable], slash: Bool) {
+        func appendPending(
+            _ syllables: [MandarinPinyinNormalizer.Syllable],
+            slash: Bool,
+            range: (location: Int, length: Int)
+        ) {
             pendingSlash.append(contentsOf: syllables.indices.map { $0 == 0 && slash })
             pendingSyllables.append(contentsOf: syllables)
+            pendingRanges.append(contentsOf: repeatElement(range, count: syllables.count))
         }
 
         func flushPending() {
@@ -163,17 +182,39 @@ public struct MandarinG2P: Sendable {
             // Order: erhua first (it shrinks the buffer), then sandhi
             // operates on the merged result so 3+3 promotion sees the
             // r-coloured syllable as a single tonal unit.
-            MandarinErhua.merge(&pendingSyllables, slashes: &pendingSlash)
+            MandarinErhua.merge(&pendingSyllables, slashes: &pendingSlash, ranges: &pendingRanges)
             MandarinToneSandhi.apply(&pendingSyllables)
             var emitted = false
             var slash = false
-            for (syl, slashBefore) in zip(pendingSyllables, pendingSlash) {
+            for ((syl, slashBefore), range) in zip(zip(pendingSyllables, pendingSlash), pendingRanges) {
                 slash = slash || slashBefore
                 if let bo = MandarinBopomofoMap.encode(
                     syllable: syl.base, tone: syl.tone, erhua: syl.erhua)
                 {
                     if slash && emitted { output.append("/") }
+                    let startScalar = output.unicodeScalars.count
                     output.append(bo)
+                    let endScalar = output.unicodeScalars.count
+                    if range.length > 0 {
+                        if let last = wordSpans.last,
+                           last.utf16Location == range.location,
+                           last.utf16Length == range.length
+                        {
+                            wordSpans[wordSpans.count - 1] = KokoroAneWordPhonemeSpan(
+                                utf16Location: range.location,
+                                utf16Length: range.length,
+                                phonemeScalarRange: last.phonemeScalarRange.lowerBound..<endScalar
+                            )
+                        } else {
+                            wordSpans.append(
+                                KokoroAneWordPhonemeSpan(
+                                    utf16Location: range.location,
+                                    utf16Length: range.length,
+                                    phonemeScalarRange: startScalar..<endScalar
+                                )
+                            )
+                        }
+                    }
                     emitted = true
                     slash = false
                 } else {
@@ -183,12 +224,27 @@ public struct MandarinG2P: Sendable {
             }
             pendingSyllables.removeAll(keepingCapacity: true)
             pendingSlash.removeAll(keepingCapacity: true)
+            pendingRanges.removeAll(keepingCapacity: true)
         }
 
+        func utf16Range(charStart: Int, charCount: Int) -> (location: Int, length: Int) {
+            guard charCount > 0, charStart >= 0, charStart + charCount <= traced.count else {
+                return (0, 0)
+            }
+            let first = traced[charStart]
+            let last = traced[charStart + charCount - 1]
+            let start = first.utf16Location
+            let end = last.utf16Location + last.utf16Length
+            return (start, max(0, end - start))
+        }
+
+        var charCursor = 0
         for (index, seg) in segments.enumerated() {
             let slash = slashBefore[index]
             switch seg {
             case .pinyin(let list, let word):
+                let range = utf16Range(charStart: charCursor, charCount: word.count)
+                charCursor += word.count
                 var syllables = list.map(MandarinPinyinNormalizer.normalize)
                 let chars = Array(word)
                 // Readings line up one per character; a phrase entry that
@@ -199,20 +255,15 @@ public struct MandarinG2P: Sendable {
                 {
                     syllables[last].isErhuaSuffix = true
                 }
-                appendPending(syllables, slash: slash)
+                appendPending(syllables, slash: slash, range: range)
                 pendingHanzi.append(contentsOf: chars)
-            case .syllables(let list, _):
-                // User-lexicon pinyin tokens — already in
-                // (base, tone) form. They join the same syllable buffer
-                // so sandhi runs across user/dict boundaries naturally
-                // (e.g. user word ending in tone-3 followed by dict
-                // word starting with tone-3 → 3+3 promotion). They are
-                // taken literally for erhua: their `er` tokens stay
-                // unflagged, and a `儿` after them has no Hanzi context
-                // to fold by.
-                appendPending(list, slash: slash)
+            case .syllables(let list, let word):
+                let range = utf16Range(charStart: charCursor, charCount: word.count)
+                charCursor += word.count
+                appendPending(list, slash: slash, range: range)
                 pendingHanzi.removeAll(keepingCapacity: true)
             case .punctuation(let s, let source):
+                charCursor += s.count
                 // Sandhi never crosses punctuation; emit accumulated
                 // syllables first.
                 flushPending()
@@ -221,12 +272,27 @@ public struct MandarinG2P: Sendable {
                 }
                 output.append(s)
             case .literal(let s):
+                let range = utf16Range(charStart: charCursor, charCount: s.count)
+                charCursor += s.count
                 // ASCII letters / digits / unmapped Bopomofo: pass
                 // through. KokoroAneVocab will encode what it can and
                 // silently drop the rest.
                 flushPending()
+                let startScalar = output.unicodeScalars.count
                 output.append(s)
+                let endScalar = output.unicodeScalars.count
+                if range.length > 0 && s.contains(where: { $0.isLetter || $0.isNumber }) {
+                    wordSpans.append(
+                        KokoroAneWordPhonemeSpan(
+                            utf16Location: range.location,
+                            utf16Length: range.length,
+                            phonemeScalarRange: startScalar..<endScalar
+                        )
+                    )
+                }
             case .disambiguated(var syllable, let hanzi):
+                let range = utf16Range(charStart: charCursor, charCount: 1)
+                charCursor += 1
                 // A g2pW pick joins the buffer like a dict reading so
                 // sandhi, erhua and the vocab encoding treat it the same.
                 if syllable.base == "er",
@@ -234,7 +300,7 @@ public struct MandarinG2P: Sendable {
                 {
                     syllable.isErhuaSuffix = true
                 }
-                appendPending([syllable], slash: slash)
+                appendPending([syllable], slash: slash, range: range)
                 pendingHanzi.append(hanzi)
             }
         }
@@ -244,7 +310,7 @@ public struct MandarinG2P: Sendable {
             throw KokoroAneError.inputProcessingFailed(
                 "Mandarin G2P produced no phonemes for input '\(text)'")
         }
-        return (output, punctuationSources)
+        return (verbalized, output, punctuationSources, wordSpans)
     }
 
     /// The dict's readings, default first, for the Hanzi at each position.
@@ -574,20 +640,35 @@ public struct MandarinG2P: Sendable {
     /// ``normalizeText(_:)`` per character, with the fullwidth mark each
     /// mapped mark came from.
     static func normalizeTracingPunctuation(_ text: String) -> [(char: Character, source: Character?)] {
-        var out: [(char: Character, source: Character?)] = []
+        normalizeTracingPunctuationWithRanges(text).map { ($0.char, $0.source) }
+    }
+
+    static func normalizeTracingPunctuationWithRanges(
+        _ text: String
+    ) -> [(char: Character, source: Character?, utf16Location: Int, utf16Length: Int)] {
+        var out: [(char: Character, source: Character?, utf16Location: Int, utf16Length: Int)] = []
         out.reserveCapacity(text.count)
-        func appendSpace() {
-            if let last = out.last, !last.char.isWhitespace { out.append((" ", nil)) }
+        func appendSpace(utf16Location: Int, utf16Length: Int) {
+            if let last = out.last, !last.char.isWhitespace {
+                out.append((" ", nil, utf16Location, utf16Length))
+            }
         }
-        for ch in text {
+        for index in text.indices {
+            let ch = text[index]
+            let utf16Loc = index.utf16Offset(in: text)
+            let utf16Len = ch.utf16.count
             if let mapped = punctuationMap[ch] {
                 for m in mapped {
-                    if m == " " { appendSpace() } else { out.append((m, ch)) }
+                    if m == " " {
+                        appendSpace(utf16Location: utf16Loc, utf16Length: utf16Len)
+                    } else {
+                        out.append((m, ch, utf16Loc, utf16Len))
+                    }
                 }
             } else if ch.isWhitespace {
-                appendSpace()
+                appendSpace(utf16Location: utf16Loc, utf16Length: utf16Len)
             } else {
-                out.append((ch, nil))
+                out.append((ch, nil, utf16Loc, utf16Len))
             }
         }
         while out.last?.char.isWhitespace == true { out.removeLast() }
