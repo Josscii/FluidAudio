@@ -87,6 +87,9 @@ public struct KokoroAneSynthesisResult: Sendable {
     /// Per-stage timings.
     public let timings: KokoroAneStageTimings
 
+    /// Word-level timestamps in seconds, aligned to the input text's UTF-16 offsets.
+    public internal(set) var wordTimestamps: [KokoroAneWordTimestamp] = []
+
     /// True when every synthesized chunk used the ANE-v3 fast vocoder: the masked decoder with the
     /// GPU SourceGenerator, or, on a Metal-free routing, with the folded ANE generator.
     public let usedFastVocoder: Bool
@@ -106,7 +109,8 @@ public struct KokoroAneSynthesisResult: Sendable {
         predictedDurations: [Int32] = [],
         normalizedText: String? = nil,
         phonemes: String = "",
-        usedFastVocoder: Bool = false
+        usedFastVocoder: Bool = false,
+        wordTimestamps: [KokoroAneWordTimestamp] = []
     ) {
         self.samples = samples
         self.sampleRate = sampleRate
@@ -118,6 +122,7 @@ public struct KokoroAneSynthesisResult: Sendable {
         self.phonemes = phonemes
         self.timings = timings
         self.usedFastVocoder = usedFastVocoder
+        self.wordTimestamps = wordTimestamps
     }
 
     /// This result less its leading silent acoustic frames (frame RMS below
@@ -159,7 +164,7 @@ public struct KokoroAneSynthesisResult: Sendable {
             samples: Array(samples[(dropped * samplesPerFrame)...]), sampleRate: sampleRate,
             encoderTokens: encoderTokens, acousticFrames: acousticFrames - dropped, timings: timings,
             inputIds: inputIds, predictedDurations: durations, normalizedText: normalizedText, phonemes: phonemes,
-            usedFastVocoder: usedFastVocoder)
+            usedFastVocoder: usedFastVocoder, wordTimestamps: wordTimestamps)
     }
 
     /// Join per-chunk results in order: samples, ids and durations are
@@ -180,6 +185,39 @@ public struct KokoroAneSynthesisResult: Sendable {
             usedFastVocoder: !parts.isEmpty && parts.allSatisfy(\.usedFastVocoder)
         )
     }
+}
+
+/// Word-level timing derived from PostAlbert `predictedDurations`.
+public struct KokoroAneWordTimestamp: Equatable, Sendable {
+    public let word: String
+    /// UTF-16 offset in the input `text` (or `normalizedText` when aligned).
+    public let utf16Location: Int
+    /// UTF-16 length in the input `text`.
+    public let utf16Length: Int
+    public let startTime: TimeInterval
+    public let endTime: TimeInterval
+
+    public init(
+        word: String,
+        utf16Location: Int,
+        utf16Length: Int,
+        startTime: TimeInterval,
+        endTime: TimeInterval
+    ) {
+        self.word = word
+        self.utf16Location = utf16Location
+        self.utf16Length = utf16Length
+        self.startTime = startTime
+        self.endTime = endTime
+    }
+}
+
+/// Internal mapping from a word's UTF-16 range in frontend-normalized text
+/// to its Unicode-scalar range in the resolved phoneme string.
+struct KokoroAneWordPhonemeSpan: Sendable {
+    let utf16Location: Int
+    let utf16Length: Int
+    let phonemeScalarRange: Range<Int>
 }
 
 /// One of the 7 stages in the laishere chain.

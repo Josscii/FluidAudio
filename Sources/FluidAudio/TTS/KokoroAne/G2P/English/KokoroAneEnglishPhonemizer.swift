@@ -81,22 +81,32 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         _ text: String,
         fallback: (String) async throws -> [String]?
     ) async throws -> String {
+        try await phonemizeWithSpans(text, fallback: fallback).phonemes
+    }
+
+    func phonemizeWithSpans(
+        _ text: String,
+        fallback: (String) async throws -> [String]?
+    ) async throws -> (phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw KokoroAneError.inputProcessingFailed("(empty input)")
         }
 
+        let leadingUTF16 = text.prefix(while: \.isWhitespace).utf16.count
         // Fold typographic apostrophes to ASCII so in-word smart-quote
         // contractions (`we’re`) survive tokenization intact (issue #774).
         let prepared = Self.normalizeApostrophes(trimmed)
 
         var parts: [String] = []
+        var scalarCount = 0
+        var wordSpans: [KokoroAneWordPhonemeSpan] = []
 
-        for token in Self.splitWords(prepared) {
-            if token.isEmpty { continue }
+        for token in Self.splitWordsWithRanges(prepared) {
+            if token.text.isEmpty { continue }
 
             // Punctuation token (single non-word char from the splitter).
-            if token.count == 1, let ch = token.first, !ch.isLetter, !ch.isNumber {
+            if token.text.count == 1, let ch = token.text.first, !ch.isLetter, !ch.isNumber {
                 guard allowedPunctuation.contains(ch) else { continue }
                 // Attach to the preceding word — Kokoro's vocab encodes
                 // punctuation as its own prosody token, but Misaki output
@@ -106,11 +116,22 @@ struct KokoroAneEnglishPhonemizer: Sendable {
                 } else {
                     parts[parts.count - 1].append(ch)
                 }
+                scalarCount += String(ch).unicodeScalars.count
                 continue
             }
 
-            if let ipa = try await resolveWord(token, fallback: fallback) {
+            if let ipa = try await resolveWord(token.text, fallback: fallback) {
+                let startScalar = parts.isEmpty ? 0 : scalarCount + 1  // +1 for " " separator
+                let ipaScalars = ipa.unicodeScalars.count
                 parts.append(ipa)
+                scalarCount = startScalar + ipaScalars
+                wordSpans.append(
+                    KokoroAneWordPhonemeSpan(
+                        utf16Location: leadingUTF16 + token.utf16Location,
+                        utf16Length: token.utf16Length,
+                        phonemeScalarRange: startScalar..<(startScalar + ipaScalars)
+                    )
+                )
             }
         }
 
@@ -119,7 +140,7 @@ struct KokoroAneEnglishPhonemizer: Sendable {
             throw KokoroAneError.inputProcessingFailed(
                 "produced no phonemes for input '\(trimmed)'")
         }
-        return joined
+        return (joined, wordSpans)
     }
 
     // MARK: - Word resolution
@@ -390,18 +411,27 @@ struct KokoroAneEnglishPhonemizer: Sendable {
     /// their own tokens, and drop whitespace. Same shape as the StyleTTS2
     /// frontend's imitation of `nltk.word_tokenize`.
     static func splitWords(_ text: String) -> [String] {
-        var out: [String] = []
+        splitWordsWithRanges(text).map(\.text)
+    }
+
+    static func splitWordsWithRanges(_ text: String) -> [(text: String, utf16Location: Int, utf16Length: Int)] {
+        var out: [(text: String, utf16Location: Int, utf16Length: Int)] = []
         var current: String = ""
+        var currentStartUTF16: Int?
+        var currentEndUTF16 = 0
 
         @inline(__always) func flushCurrent() {
-            if !current.isEmpty {
-                out.append(current)
+            if !current.isEmpty, let start = currentStartUTF16 {
+                out.append((current, start, currentEndUTF16 - start))
                 current.removeAll(keepingCapacity: true)
+                currentStartUTF16 = nil
             }
         }
 
         for index in text.indices {
             let ch = text[index]
+            let utf16Start = index.utf16Offset(in: text)
+            let utf16Len = ch.utf16.count
             if ch.isWhitespace {
                 flushCurrent()
             } else if ch == "'" {
@@ -411,17 +441,22 @@ struct KokoroAneEnglishPhonemizer: Sendable {
                     && (text[nextIndex].isLetter || text[nextIndex].isNumber)
                 if !current.isEmpty && nextIsWord {
                     current.append(ch)
+                    currentEndUTF16 = utf16Start + utf16Len
                 } else if current.isEmpty && Self.startsKnownLeadingApostropheWord(in: text, at: index) {
+                    currentStartUTF16 = utf16Start
                     current.append(ch)
+                    currentEndUTF16 = utf16Start + utf16Len
                 } else {
                     flushCurrent()
-                    out.append(String(ch))
+                    out.append((String(ch), utf16Start, utf16Len))
                 }
             } else if ch.isLetter || ch.isNumber || ch == "-" {
+                if currentStartUTF16 == nil { currentStartUTF16 = utf16Start }
                 current.append(ch)
+                currentEndUTF16 = utf16Start + utf16Len
             } else {
                 flushCurrent()
-                out.append(String(ch))
+                out.append((String(ch), utf16Start, utf16Len))
             }
         }
         flushCurrent()

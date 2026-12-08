@@ -42,11 +42,28 @@ public enum MandarinErhua {
     /// ``merge(_:)`` keeping `slashes`, one word-boundary flag per
     /// syllable, aligned. A folded `儿` that opened a word (the segmenter
     /// split `花园` | `儿里`) hands its flag to the syllable after it.
-    static func merge(_ syllables: inout [MandarinPinyinNormalizer.Syllable], slashes: inout [Bool]) {
+    static func merge(
+        _ syllables: inout [MandarinPinyinNormalizer.Syllable],
+        slashes: inout [Bool],
+        ranges: inout [(location: Int, length: Int)]
+    ) {
         for removed in mergeReportingRemovals(&syllables) {
             if slashes[removed], removed + 1 < slashes.count { slashes[removed + 1] = true }
             slashes.remove(at: removed)
+            if removed < ranges.count, removed - 1 >= 0 {
+                let prev = ranges[removed - 1]
+                let cur = ranges[removed]
+                let start = min(prev.location, cur.location)
+                let end = max(prev.location + prev.length, cur.location + cur.length)
+                ranges[removed - 1] = (start, end - start)
+                ranges.remove(at: removed)
+            }
         }
+    }
+
+    static func merge(_ syllables: inout [MandarinPinyinNormalizer.Syllable], slashes: inout [Bool]) {
+        var emptyRanges: [(location: Int, length: Int)] = []
+        merge(&syllables, slashes: &slashes, ranges: &emptyRanges)
     }
 
     /// ``merge(_:)``, returning the indices (into the input) of the

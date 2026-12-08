@@ -12,27 +12,88 @@ enum JapaneseCutlet {
         var surface: String
         var hira: String
         var charType: Int
+        var utf16Location: Int = 0
+        var utf16Length: Int = 0
     }
 
     private struct Token {
         var surface: String
         var space: Bool
+        var utf16Location: Int = 0
+        var utf16Length: Int = 0
+        var isWord: Bool = false
     }
 
     static func phonemize(_ text: String, tokenizer: JapaneseTokenizer, words dictionaryWords: Set<String>) -> String {
-        guard !text.isEmpty else { return "" }
+        phonemizeWithSpans(text, tokenizer: tokenizer, words: dictionaryWords).phonemes
+    }
+
+    static func phonemizeWithSpans(
+        _ text: String,
+        tokenizer: JapaneseTokenizer,
+        words dictionaryWords: Set<String>
+    ) -> (normalizedText: String, phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
+        guard !text.isEmpty else { return (text, "", []) }
         let normalized = normalize(text)
+        var utf16Cursor = 0
+        let nsNormalized = normalized as NSString
         let words = tokenizer.tokenize(normalized).map { token -> Word in
             let reading = token.pron.isEmpty ? (token.kana.isEmpty ? token.surface : token.kana) : token.pron
+            let found = nsNormalized.range(
+                of: token.surface,
+                options: [],
+                range: NSRange(location: utf16Cursor, length: max(0, nsNormalized.length - utf16Cursor))
+            )
+            let loc: Int
+            let len: Int
+            if found.location != NSNotFound {
+                loc = found.location
+                len = found.length
+                utf16Cursor = loc + len
+            } else {
+                loc = utf16Cursor
+                len = 0
+            }
             return Word(
                 surface: token.surface, hira: katakanaToHiragana(reading),
-                charType: token.charType == 7 || !token.isUnknown ? 6 : token.charType)
+                charType: token.charType == 7 || !token.isUnknown ? 6 : token.charType,
+                utf16Location: loc, utf16Length: len)
         }
         let tokens = romajiTokens(words, dictionaryWords: dictionaryWords)
         var out = tokens.map { $0.surface + ($0.space ? " " : "") }.joined()
         out = out.split(whereSeparator: { $0 == " " }).joined(separator: " ")
         out = out.replacingOccurrences(of: "(", with: "«").replacingOccurrences(of: ")", with: "»")
-        return removingSpacesAroundGlottalStop(out)
+        let finalPhonemes = removingSpacesAroundGlottalStop(out)
+
+        // Map each token's non-space scalars onto `finalPhonemes` scalar indices.
+        let finalScalars = Array(finalPhonemes.unicodeScalars)
+        var nonSpaceOffsets: [Int] = []
+        nonSpaceOffsets.reserveCapacity(finalScalars.count)
+        for (idx, scalar) in finalScalars.enumerated() where scalar != " " {
+            nonSpaceOffsets.append(idx)
+        }
+
+        var wordSpans: [KokoroAneWordPhonemeSpan] = []
+        var nonSpaceCursor = 0
+        for token in tokens {
+            let count = token.surface.unicodeScalars.filter { $0 != " " }.count
+            guard count > 0 else { continue }
+            let startIdx = nonSpaceCursor
+            let endIdx = min(nonSpaceOffsets.count, startIdx + count)
+            nonSpaceCursor = endIdx
+            if token.isWord && token.utf16Length > 0 && startIdx < endIdx {
+                let scalarStart = nonSpaceOffsets[startIdx]
+                let scalarEnd = nonSpaceOffsets[endIdx - 1] + 1
+                wordSpans.append(
+                    KokoroAneWordPhonemeSpan(
+                        utf16Location: token.utf16Location,
+                        utf16Length: token.utf16Length,
+                        phonemeScalarRange: scalarStart..<scalarEnd
+                    )
+                )
+            }
+        }
+        return (normalized, finalPhonemes, wordSpans)
     }
 
     // MARK: - Normalization
@@ -142,12 +203,28 @@ enum JapaneseCutlet {
             }
         }
         let words = groups.map { group in
-            Word(surface: group.map(\.surface).joined(), hira: group.map(\.hira).joined(), charType: group[0].charType)
+            let first = group[0]
+            let last = group[group.count - 1]
+            let end = last.utf16Location + last.utf16Length
+            return Word(
+                surface: group.map(\.surface).joined(),
+                hira: group.map(\.hira).joined(),
+                charType: first.charType,
+                utf16Location: first.utf16Location,
+                utf16Length: max(0, end - first.utf16Location)
+            )
         }
         var out: [Token] = []
         for word in words {
             let roma = romajiWord(word)
-            var token = Token(surface: roma, space: false)
+            let isWord = word.surface.contains { $0.isLetter || $0.isNumber }
+            var token = Token(
+                surface: roma,
+                space: false,
+                utf16Location: word.utf16Location,
+                utf16Length: word.utf16Length,
+                isWord: isWord
+            )
             let surface = word.surface
             if ["「", "『", "«"].contains(surface) || ["(", "["].contains(roma) {
                 if !out.isEmpty { out[out.count - 1].space = true }

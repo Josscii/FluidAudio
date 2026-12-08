@@ -23,6 +23,12 @@ actor FrenchG2P {
     }
 
     func phonemize(_ text: String) async throws -> String {
+        try await phonemizeWithSpans(text).phonemes
+    }
+
+    func phonemizeWithSpans(
+        _ text: String
+    ) async throws -> (normalizedText: String, phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
         let lexicon = self.lexicon
         var misses: [String] = []
         _ = FrenchPhonology.phonemize(text, isLexiconEntry: lexicon.contains) { word in
@@ -35,7 +41,7 @@ actor FrenchG2P {
             fallbackCache[word] = try await fallback(word) ?? ""
         }
         let cache = fallbackCache
-        return FrenchPhonology.phonemize(text, isLexiconEntry: lexicon.contains) { word in
+        return FrenchPhonology.phonemizeWithSpans(text, isLexiconEntry: lexicon.contains) { word in
             FrenchPhonology.lookup(word, lexicon: lexicon)
                 ?? cache[word].flatMap { $0.isEmpty ? nil : .raw($0) }
         }
@@ -68,6 +74,14 @@ enum FrenchPhonology {
         isLexiconEntry: (String) -> Bool,
         lookup: (String) -> Pronunciation?
     ) -> String {
+        phonemizeWithSpans(text, isLexiconEntry: isLexiconEntry, lookup: lookup).phonemes
+    }
+
+    static func phonemizeWithSpans(
+        _ text: String,
+        isLexiconEntry: (String) -> Bool,
+        lookup: (String) -> Pronunciation?
+    ) -> (normalizedText: String, phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
         let normalized = text.precomposedStringWithCanonicalMapping
             .replacingOccurrences(of: "’", with: "'")
             .replacingOccurrences(of: "«", with: "“")
@@ -80,6 +94,8 @@ enum FrenchPhonology {
             var word: String = ""
             var hAspire = false
             var spaceBefore = false
+            var utf16Location = 0
+            var utf16Length = 0
         }
 
         var items: [Item] = []
@@ -90,12 +106,21 @@ enum FrenchPhonology {
                 continue
             }
             guard token.isWord else {
-                items.append(Item(isWord: false, phonemes: token.text, spaceBefore: token.spaceBefore))
+                items.append(
+                    Item(
+                        isWord: false, phonemes: token.text, spaceBefore: token.spaceBefore,
+                        utf16Location: token.utf16Location, utf16Length: token.utf16Length))
                 continue
             }
             if let (length, phonemes) = matchPhrase(tokens, at: index) {
-                let last = tokens[index + length - 1].text.lowercased()
-                items.append(Item(isWord: true, phonemes: phonemes, word: last, spaceBefore: token.spaceBefore))
+                let lastToken = tokens[index + length - 1]
+                let last = lastToken.text.lowercased()
+                let spanStart = token.utf16Location
+                let spanEnd = lastToken.utf16Location + lastToken.utf16Length
+                items.append(
+                    Item(
+                        isWord: true, phonemes: phonemes, word: last, spaceBefore: token.spaceBefore,
+                        utf16Location: spanStart, utf16Length: max(0, spanEnd - spanStart)))
                 skip = length - 1
                 continue
             }
@@ -103,7 +128,10 @@ enum FrenchPhonology {
             let trailingApostrophe = lower.hasSuffix("'")
             while lower.hasSuffix("'") { lower.removeLast() }
             if isSpelledAcronym(token.text) {
-                items.append(Item(isWord: true, phonemes: spell(lower), word: lower, spaceBefore: token.spaceBefore))
+                items.append(
+                    Item(
+                        isWord: true, phonemes: spell(lower), word: lower, spaceBefore: token.spaceBefore,
+                        utf16Location: token.utf16Location, utf16Length: token.utf16Length))
                 continue
             }
             var prefix = ""
@@ -166,13 +194,14 @@ enum FrenchPhonology {
             items.append(
                 Item(
                     isWord: true, phonemes: phonemes, word: classWord, hAspire: hAspire,
-                    spaceBefore: token.spaceBefore))
+                    spaceBefore: token.spaceBefore,
+                    utf16Location: token.utf16Location, utf16Length: token.utf16Length))
         }
 
-        var out: [(isWord: Bool, text: String, spaceBefore: Bool)] = []
+        var out: [(isWord: Bool, text: String, spaceBefore: Bool, utf16Location: Int, utf16Length: Int)] = []
         for (k, item) in items.enumerated() {
             guard item.isWord else {
-                out.append((false, item.phonemes, item.spaceBefore))
+                out.append((false, item.phonemes, item.spaceBefore, item.utf16Location, item.utf16Length))
                 continue
             }
             var phonemes = item.phonemes
@@ -181,9 +210,10 @@ enum FrenchPhonology {
             {
                 phonemes = applyLiaison(item.word, phonemes)  // elided too: d'un ami → dœ̃n, l'on a → lɔ̃n
             }
-            out.append((true, phonemes, item.spaceBefore))
+            out.append((true, phonemes, item.spaceBefore, item.utf16Location, item.utf16Length))
         }
-        return join(out)
+        let joined = joinWithSpans(out)
+        return (normalized, joined.phonemes, joined.wordSpans)
     }
 
     /// Initialisms without a vowel letter (SNCF, TGV) and lone capitals are
@@ -435,6 +465,8 @@ enum FrenchPhonology {
         /// Whitespace preceded the token in the input; espeak mirrors it
         /// (« bonjour » vs «civilisation», objectif : …).
         var spaceBefore = false
+        var utf16Location = 0
+        var utf16Length = 0
     }
 
     /// Words are letter runs joined by internal apostrophes or hyphens
@@ -442,6 +474,15 @@ enum FrenchPhonology {
     /// Any other non-space, non-digit character is its own punctuation token.
     static func tokenize(_ text: String) -> [Token] {
         let chars = Array(text)
+        var charUTF16Starts: [Int] = []
+        charUTF16Starts.reserveCapacity(chars.count + 1)
+        var offset = 0
+        for ch in chars {
+            charUTF16Starts.append(offset)
+            offset += ch.utf16.count
+        }
+        charUTF16Starts.append(offset)
+
         var tokens: [Token] = []
         var i = 0
         var sawSpace = false
@@ -460,13 +501,23 @@ enum FrenchPhonology {
                     while j < chars.count, chars[j].isLetter { j += 1 }
                 }
                 if j < chars.count, chars[j] == "'" { j += 1 }
-                tokens.append(Token(text: String(chars[i..<j]), isWord: true, spaceBefore: sawSpace))
+                let loc = charUTF16Starts[i]
+                let len = charUTF16Starts[j] - loc
+                tokens.append(
+                    Token(
+                        text: String(chars[i..<j]), isWord: true, spaceBefore: sawSpace,
+                        utf16Location: loc, utf16Length: len))
                 sawSpace = false
                 i = j
                 continue
             }
             if !ch.isNumber, ch != "_" {
-                tokens.append(Token(text: String(ch), isWord: false, spaceBefore: sawSpace))
+                let loc = charUTF16Starts[i]
+                let len = charUTF16Starts[i + 1] - loc
+                tokens.append(
+                    Token(
+                        text: String(ch), isWord: false, spaceBefore: sawSpace,
+                        utf16Location: loc, utf16Length: len))
                 sawSpace = false
             }
             i += 1
@@ -476,19 +527,33 @@ enum FrenchPhonology {
 
     /// Join with the input's spacing. Adjacent words always get a space; an
     /// empty item (unpronounceable word) passes its leading space on.
-    private static func join(_ items: [(isWord: Bool, text: String, spaceBefore: Bool)]) -> String {
+    private static func joinWithSpans(
+        _ items: [(isWord: Bool, text: String, spaceBefore: Bool, utf16Location: Int, utf16Length: Int)]
+    ) -> (phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
         var s = ""
         var pendingSpace = false
         var lastWasWord = false
+        var wordSpans: [KokoroAneWordPhonemeSpan] = []
         for item in items {
             pendingSpace = pendingSpace || item.spaceBefore
             if item.text.isEmpty { continue }
             if !s.isEmpty, pendingSpace || (item.isWord && lastWasWord) { s += " " }
+            let startScalar = s.unicodeScalars.count
             s += item.text
+            let endScalar = s.unicodeScalars.count
+            if item.isWord && item.utf16Length > 0 {
+                wordSpans.append(
+                    KokoroAneWordPhonemeSpan(
+                        utf16Location: item.utf16Location,
+                        utf16Length: item.utf16Length,
+                        phonemeScalarRange: startScalar..<endScalar
+                    )
+                )
+            }
             pendingSpace = false
             lastWasWord = item.isWord
         }
-        return s
+        return (s, wordSpans)
     }
 
     // MARK: - Regex helpers

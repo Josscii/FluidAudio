@@ -19,12 +19,18 @@ actor JapaneseG2P {
     }
 
     func phonemize(_ text: String) throws -> String {
+        try phonemizeWithSpans(text).phonemes
+    }
+
+    func phonemizeWithSpans(
+        _ text: String
+    ) throws -> (normalizedText: String, phonemes: String, wordSpans: [KokoroAneWordPhonemeSpan]) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw KokoroAneError.inputProcessingFailed("Japanese G2P received empty text.")
         }
-        let result = JapaneseCutlet.phonemize(trimmed, tokenizer: tokenizer, words: dictionaryWords)
-        guard !result.isEmpty else {
+        let result = JapaneseCutlet.phonemizeWithSpans(trimmed, tokenizer: tokenizer, words: dictionaryWords)
+        guard !result.phonemes.isEmpty else {
             throw KokoroAneError.inputProcessingFailed("Japanese G2P produced no phonemes for '\(text)'.")
         }
         return result
